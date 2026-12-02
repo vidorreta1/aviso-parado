@@ -1,0 +1,27 @@
+plugins { id 'com.android.application' }
+android {
+    namespace 'es.vido.avisoparado'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'es.vido.avisoparado'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+    signingConfigs {
+        fija {
+            storeFile file('aviso.keystore')
+            storePassword 'avisoparado'
+            keyAlias 'aviso'
+            keyPassword 'avisoparado'
+        }
+    }
+    buildTypes {
+        debug { signingConfig signingConfigs.fija }
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
