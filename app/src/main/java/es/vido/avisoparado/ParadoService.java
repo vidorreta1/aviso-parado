@@ -5,6 +5,8 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.app.Person;
+import android.app.RemoteInput;
 import android.app.Service;
 import android.app.usage.UsageEvents;
 import android.app.usage.UsageStatsManager;
@@ -48,7 +50,7 @@ import java.util.Locale;
 public class ParadoService extends Service implements LocationListener {
 
     public static final String A_PARADO = "PARADO", A_MARCHA = "MARCHA", A_ACTIVAR = "ACTIVAR",
-            A_PAUSAR = "PAUSAR", A_APAGAR = "APAGAR", A_PROBAR = "PROBAR", A_REVISAR = "REVISAR";
+            A_PAUSAR = "PAUSAR", A_APAGAR = "APAGAR", A_PROBAR = "PROBAR", A_REVISAR = "REVISAR", A_PASAJERO = "PASAJERO";
 
     // Estado compartido con la pantalla principal
     public static volatile boolean vivo = false;
@@ -57,6 +59,7 @@ public class ParadoService extends Service implements LocationListener {
     public static volatile String gps = "GPS apagado";
     public static volatile float velKmh = -1;
     public static volatile boolean fueraZona = false;
+    public static volatile boolean pasajero = false;
     public static volatile long fueraDesde = 0;
 
     // Detección por velocidad
@@ -87,7 +90,7 @@ public class ParadoService extends Service implements LocationListener {
     private float ultVel = 99f;
     private int rapidas;
 
-    private TextView piloto, pilotoFuera;
+    private TextView piloto, pilotoFuera, pilotoPas;
     private LinearLayout pilotoBox;
     private java.util.List<double[]> zona;
     private boolean zonaConocida;
@@ -117,6 +120,7 @@ public class ParadoService extends Service implements LocationListener {
             return;
         }
         vivo = true;
+        pasajero = p.getBoolean("pasajero", false);
         tts = new TextToSpeech(this, s -> {
             ttsOk = s == TextToSpeech.SUCCESS;
             if (ttsOk) {
@@ -150,6 +154,14 @@ public class ParadoService extends Service implements LocationListener {
             case A_ACTIVAR: activar(true); break;
             case A_PAUSAR: pausar(); break;
             case A_PROBAR: aviso(false, true); break;
+            case A_PASAJERO:
+                pasajero = !pasajero;
+                p.edit().putBoolean("pasajero", pasajero).apply();
+                if (pasajero) ocultarOverlay();
+                vibrar(new long[]{0, 60});
+                actualizarPiloto();
+                actualizarNotif();
+                break;
             case A_REVISAR:
                 zona = Zona.cargar(p);
                 zonaConocida = false;
@@ -379,6 +391,7 @@ public class ParadoService extends Service implements LocationListener {
 
     // ---------- Avisos ----------
     private void aviso(boolean fin, boolean prueba) {
+        if (pasajero && !prueba) return; // con pasajero: sin avisos
         int L = p.getInt("lim", 10);
         float pre = p.getFloat("pre", 1f);
         String titulo, texto;
@@ -395,6 +408,7 @@ public class ParadoService extends Service implements LocationListener {
         }
         vibrar(fin ? new long[]{0, 700, 200, 700, 200, 700} : new long[]{0, 400, 150, 400});
         notifAlerta(titulo, texto);
+        mensajeAuto(titulo + " " + texto);
         hablar(prueba || !fin ? "Cuidado, cuidado. Vas a llegar a " + L + " minutos parado." : texto);
         mostrarOverlay(titulo, texto, fin ? Color.rgb(228, 0, 43) : Color.rgb(242, 169, 0), fin);
     }
@@ -515,6 +529,22 @@ public class ParadoService extends Service implements LocationListener {
         piloto.setBackground(g);
         piloto.setTextColor(color == ambar ? Color.BLACK : Color.WHITE);
         piloto.setText(txt);
+        if (p.getBoolean("botonPasajero", true)) {
+            GradientDrawable pg = new GradientDrawable();
+            pg.setCornerRadius(dp(12));
+            if (pasajero) {
+                pg.setColor(Color.rgb(108, 52, 200));
+                pilotoPas.setTextColor(Color.WHITE);
+                pilotoPas.setText("Pasajero");
+            } else {
+                pg.setColor(Color.argb(200, 30, 30, 30));
+                pg.setStroke(dp(1), Color.WHITE);
+                pilotoPas.setTextColor(Color.WHITE);
+                pilotoPas.setText("Libre");
+            }
+            pilotoPas.setBackground(pg);
+            pilotoPas.setVisibility(View.VISIBLE);
+        } else pilotoPas.setVisibility(View.GONE);
         if (fueraZona && fueraDesde > 0) {
             pilotoFuera.setText("Fuera " + fmt(now - fueraDesde));
             pilotoFuera.setVisibility(View.VISIBLE);
@@ -544,6 +574,18 @@ public class ParadoService extends Service implements LocationListener {
         LinearLayout.LayoutParams fl = new LinearLayout.LayoutParams(-2, -2);
         fl.topMargin = dp(3);
         pilotoBox.addView(pilotoFuera, fl);
+        pilotoPas = new TextView(this);
+        pilotoPas.setTextSize(11);
+        pilotoPas.setTypeface(Typeface.DEFAULT_BOLD);
+        pilotoPas.setGravity(Gravity.CENTER);
+        pilotoPas.setMinWidth(dp(58));
+        pilotoPas.setPadding(dp(8), dp(5), dp(8), dp(5));
+        pilotoPas.setOnClickListener(v -> {
+            try { startService(new Intent(this, ParadoService.class).setAction(A_PASAJERO)); } catch (Exception ignored) { }
+        });
+        LinearLayout.LayoutParams pl = new LinearLayout.LayoutParams(-2, -2);
+        pl.topMargin = dp(4);
+        pilotoBox.addView(pilotoPas, pl);
 
         pilotoLp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
@@ -590,6 +632,7 @@ public class ParadoService extends Service implements LocationListener {
         pilotoBox = null;
         piloto = null;
         pilotoFuera = null;
+        pilotoPas = null;
     }
 
     // ---------- Zona (Rondas): un pitido discreto al salir y al volver, y contador de tiempo fuera ----------
@@ -617,16 +660,20 @@ public class ParadoService extends Service implements LocationListener {
         if (objetivo) {
             fueraZona = true;
             fueraDesde = now;
-            pitido(true);
-            hablar("Fuera de zona.");
+            if (!pasajero) {
+                pitido(true);
+                hablar("Fuera de zona.");
+                mensajeAuto("Fuera de zona.");
+            }
         } else {
             long dur = now - fueraDesde;
             sumarFuera(dur);
             fueraZona = false;
             fueraDesde = 0;
-            pitido(false);
+            if (!pasajero) pitido(false);
             long min = dur / 60000;
-            hablar("Dentro de zona." + (min >= 1 ? " Has estado fuera " + min + (min == 1 ? " minuto." : " minutos.") : ""));
+            String msg = "Dentro de zona." + (min >= 1 ? " Has estado fuera " + min + (min == 1 ? " minuto." : " minutos.") : "");
+            if (!pasajero) { hablar(msg); mensajeAuto(msg); }
         }
         actualizarPiloto();
     }
@@ -681,6 +728,12 @@ public class ParadoService extends Service implements LocationListener {
         al.setVibrationPattern(new long[]{0, 500, 200, 500});
         al.setBypassDnd(true);
         nm.createNotificationChannel(al);
+
+        NotificationChannel au = new NotificationChannel("auto", "Avisos en Android Auto",
+                NotificationManager.IMPORTANCE_HIGH);
+        au.setSound(null, null);
+        au.enableVibration(false);
+        nm.createNotificationChannel(au);
     }
 
     private PendingIntent pi(String accion, int code) {
@@ -707,20 +760,58 @@ public class ParadoService extends Service implements LocationListener {
                             : "Pausado")
                     .addAction(new Notification.Action.Builder(null, "Activar ya", pi(A_ACTIVAR, 3)).build());
         } else if (paradoDesde == 0) {
-            b.setContentTitle("En marcha")
+            b.setContentTitle(pasajero ? "En marcha · con pasajero (avisos en silencio)" : "En marcha")
                     .setContentText("Vigilando: límite " + p.getInt("lim", 10) + " min parado")
                     .addAction(new Notification.Action.Builder(null, "Estoy parado", pi(A_PARADO, 1)).build())
+                    .addAction(new Notification.Action.Builder(null, pasajero ? "Libre" : "Con pasajero", pi(A_PASAJERO, 5)).build())
                     .addAction(new Notification.Action.Builder(null, "Pausar", pi(A_PAUSAR, 4)).build());
         } else {
-            b.setContentTitle("Parado")
+            b.setContentTitle(pasajero ? "Parado · con pasajero" : "Parado")
                     .setContentText("Límite " + p.getInt("lim", 10) + " min")
                     .setWhen(paradoDesde)
                     .setShowWhen(true)
                     .setUsesChronometer(true)
                     .addAction(new Notification.Action.Builder(null, "En marcha", pi(A_MARCHA, 2)).build())
+                    .addAction(new Notification.Action.Builder(null, pasajero ? "Libre" : "Con pasajero", pi(A_PASAJERO, 5)).build())
                     .addAction(new Notification.Action.Builder(null, "Pausar", pi(A_PAUSAR, 4)).build());
         }
         return b.build();
+    }
+
+    /** Aviso como mensaje: Android Auto lo muestra en la pantalla del coche y lo lee en voz alta. */
+    private void mensajeAuto(String texto) {
+        if (Build.VERSION.SDK_INT < 28 || pasajero || !p.getBoolean("auto", true)) return;
+        try {
+            Person yo = new Person.Builder().setName("Yo").build();
+            Person app = new Person.Builder().setName("Aviso Parado").build();
+            Notification.MessagingStyle st = new Notification.MessagingStyle(yo)
+                    .setConversationTitle("Aviso Parado");
+            st.addMessage(new Notification.MessagingStyle.Message(texto, System.currentTimeMillis(), app));
+            int mutable = Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0;
+            PendingIntent rpi = PendingIntent.getBroadcast(this, 10,
+                    new Intent(this, AutoReceiver.class).setAction("RESPONDER"),
+                    mutable | PendingIntent.FLAG_UPDATE_CURRENT);
+            PendingIntent lpi = PendingIntent.getBroadcast(this, 11,
+                    new Intent(this, AutoReceiver.class).setAction("LEIDO"),
+                    PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+            Notification.Action responder = new Notification.Action.Builder(null, "Responder", rpi)
+                    .addRemoteInput(new RemoteInput.Builder("respuesta").setLabel("Responder").build())
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
+                    .setShowsUserInterface(false).build();
+            Notification.Action leido = new Notification.Action.Builder(null, "Leído", lpi)
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_MARK_AS_READ)
+                    .setShowsUserInterface(false).build();
+            Notification n = new Notification.Builder(this, "auto")
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setStyle(st)
+                    .setCategory(Notification.CATEGORY_MESSAGE)
+                    .addAction(responder)
+                    .addAction(leido)
+                    .setAutoCancel(true)
+                    .setTimeoutAfter(90000)
+                    .build();
+            getSystemService(NotificationManager.class).notify(3, n);
+        } catch (Exception ignored) { }
     }
 
     private void actualizarNotif() {

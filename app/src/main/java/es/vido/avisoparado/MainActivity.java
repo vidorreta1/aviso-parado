@@ -43,7 +43,7 @@ public class MainActivity extends Activity {
 
     private SharedPreferences p;
     private TextView tEstado, tTiempo, tGps, tApp, tZona;
-    private Button bServicio;
+    private Button bServicio, bPas;
     private LinearLayout permisos;
     private final Handler h = new Handler(Looper.getMainLooper());
     private final Runnable refresco = new Runnable() {
@@ -99,6 +99,8 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams lf = new LinearLayout.LayoutParams(-1, -2);
         lf.topMargin = dp(10);
         c.addView(fila, lf);
+        bPas = boton("", GRIS, v -> { if (asegurarServicio()) enviar(ParadoService.A_PASAJERO); });
+        c.addView(bPas, lpBoton(52));
 
         // Ajustes
         c.addView(seccion("Ajustes"));
@@ -113,6 +115,8 @@ public class MainActivity extends Activity {
         c.addView(interruptor("Pitido al salir de zona (Rondas)", "zonaOn", true));
         c.addView(boton("Ver / ajustar la zona en el mapa", GRIS,
                 v -> startActivity(new Intent(this, ZonaActivity.class))), lpBoton(48));
+        c.addView(interruptor("Botón «Libre / Pasajero» bajo el piloto", "botonPasajero", true));
+        c.addView(interruptor("Avisos también en Android Auto", "auto", true));
         c.addView(interruptor("Aviso por voz", "voz", true));
         c.addView(interruptor("Repetir cada minuto pasado el límite", "rep", true));
         c.addView(boton("Probar aviso (sale en 5 s)", AMBAR, v -> probar()), lpBoton(52));
@@ -123,6 +127,9 @@ public class MainActivity extends Activity {
         permisos.setOrientation(LinearLayout.VERTICAL);
         c.addView(permisos);
 
+        c.addView(texto("\nAndroid Auto: como la app no viene de Play Store, abre Android Auto › Ajustes, "
+                + "toca 10 veces «Versión» para activar el modo desarrollador y, en el menú ⋮ › Ajustes de desarrollador, "
+                + "activa «Fuentes desconocidas». Los avisos saldrán como mensajes y te los leerá.", 13, false));
         c.addView(texto("\nEn Xiaomi, Huawei, Oppo o Samsung activa también «Inicio automático» "
                 + "y pon la batería de esta app en «Sin restricciones», o el sistema puede cerrarla.", 13, false));
 
@@ -172,6 +179,9 @@ public class MainActivity extends Activity {
             }
         }
         tGps.setText(ParadoService.vivo && ParadoService.activo ? ParadoService.gps : "");
+        boolean pas = ParadoService.vivo ? ParadoService.pasajero : p.getBoolean("pasajero", false);
+        bPas.setText(pas ? "Con pasajero (avisos en silencio) · tocar al dejarlo" : "Libre · tocar al recoger pasajero");
+        fondo(bPas, pas ? Color.rgb(108, 52, 200) : GRIS);
         long fh = ParadoService.fueraHoy(p);
         String z = "";
         if (ParadoService.fueraZona && ParadoService.fueraDesde > 0)
