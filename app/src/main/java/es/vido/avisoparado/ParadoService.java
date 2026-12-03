@@ -796,11 +796,9 @@ public class ParadoService extends Service implements LocationListener {
                     PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification.Action responder = new Notification.Action.Builder(null, "Responder", rpi)
                     .addRemoteInput(new RemoteInput.Builder("respuesta").setLabel("Responder").build())
-                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY)
-                    .setShowsUserInterface(false).build();
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_REPLY).build();
             Notification.Action leido = new Notification.Action.Builder(null, "Leído", lpi)
-                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_MARK_AS_READ)
-                    .setShowsUserInterface(false).build();
+                    .setSemanticAction(Notification.Action.SEMANTIC_ACTION_MARK_AS_READ).build();
             Notification n = new Notification.Builder(this, "auto")
                     .setSmallIcon(android.R.drawable.ic_dialog_alert)
                     .setStyle(st)
