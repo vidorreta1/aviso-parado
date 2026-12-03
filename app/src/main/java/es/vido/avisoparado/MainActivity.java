@@ -42,7 +42,7 @@ public class MainActivity extends Activity {
             AMBAR = Color.rgb(242, 169, 0), GRIS = Color.rgb(60, 60, 60);
 
     private SharedPreferences p;
-    private TextView tEstado, tTiempo, tGps, tApp;
+    private TextView tEstado, tTiempo, tGps, tApp, tZona;
     private Button bServicio;
     private LinearLayout permisos;
     private final Handler h = new Handler(Looper.getMainLooper());
@@ -75,6 +75,10 @@ public class MainActivity extends Activity {
         tGps = texto("", 14, false);
         tGps.setGravity(Gravity.CENTER);
         c.addView(tGps);
+        tZona = texto("", 15, true);
+        tZona.setGravity(Gravity.CENTER);
+        tZona.setPadding(0, dp(4), 0, 0);
+        c.addView(tZona);
 
         bServicio = boton("", VERDE, v -> {
             if (ParadoService.vivo) enviar(ParadoService.A_APAGAR);
@@ -106,6 +110,9 @@ public class MainActivity extends Activity {
         c.addView(tApp);
         c.addView(boton("Elegir app de conductor", GRIS, v -> elegirApp()), lpBoton(48));
         c.addView(interruptor("Piloto en pantalla (verde en marcha, rojo parado)", "piloto", true));
+        c.addView(interruptor("Pitido al salir de zona (Rondas)", "zonaOn", true));
+        c.addView(boton("Ver / ajustar la zona en el mapa", GRIS,
+                v -> startActivity(new Intent(this, ZonaActivity.class))), lpBoton(48));
         c.addView(interruptor("Aviso por voz", "voz", true));
         c.addView(interruptor("Repetir cada minuto pasado el límite", "rep", true));
         c.addView(boton("Probar aviso (sale en 5 s)", AMBAR, v -> probar()), lpBoton(52));
@@ -165,6 +172,14 @@ public class MainActivity extends Activity {
             }
         }
         tGps.setText(ParadoService.vivo && ParadoService.activo ? ParadoService.gps : "");
+        long fh = ParadoService.fueraHoy(p);
+        String z = "";
+        if (ParadoService.fueraZona && ParadoService.fueraDesde > 0)
+            z = "Fuera de zona: " + ParadoService.fmt(System.currentTimeMillis() - ParadoService.fueraDesde);
+        else if (ParadoService.vivo && ParadoService.activo && p.getBoolean("zonaOn", true)) z = "Dentro de zona";
+        if (fh >= 60000) z += (z.isEmpty() ? "" : " · ") + "Hoy fuera: " + ParadoService.fmt(fh);
+        tZona.setText(z);
+        tZona.setTextColor(ParadoService.fueraZona ? Color.rgb(31, 111, 235) : Color.GRAY);
     }
 
     private void pintarPermisos() {

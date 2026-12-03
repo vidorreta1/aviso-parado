@@ -22,6 +22,8 @@ import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
 import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
 import android.media.RingtoneManager;
 import android.net.Uri;
 import android.os.Build;
@@ -54,6 +56,8 @@ public class ParadoService extends Service implements LocationListener {
     public static volatile long paradoDesde = 0;
     public static volatile String gps = "GPS apagado";
     public static volatile float velKmh = -1;
+    public static volatile boolean fueraZona = false;
+    public static volatile long fueraDesde = 0;
 
     // Detección por velocidad
     private static final float LENTO = 1.4f;      // < 5 km/h = quieto
@@ -83,7 +87,11 @@ public class ParadoService extends Service implements LocationListener {
     private float ultVel = 99f;
     private int rapidas;
 
-    private TextView piloto;
+    private TextView piloto, pilotoFuera;
+    private LinearLayout pilotoBox;
+    private java.util.List<double[]> zona;
+    private boolean zonaConocida;
+    private int cambiosZona;
     private WindowManager.LayoutParams pilotoLp;
 
     private final Runnable tick = new Runnable() {
@@ -143,6 +151,9 @@ public class ParadoService extends Service implements LocationListener {
             case A_PAUSAR: pausar(); break;
             case A_PROBAR: aviso(false, true); break;
             case A_REVISAR:
+                zona = Zona.cargar(p);
+                zonaConocida = false;
+                if (!p.getBoolean("zonaOn", true)) reiniciarZona();
                 if (!p.getBoolean("soloMoove", true) && !activo) activar(false);
                 actualizarPiloto();
                 actualizarNotif();
@@ -166,6 +177,7 @@ public class ParadoService extends Service implements LocationListener {
         soltarWakeLock();
         ocultarOverlay();
         quitarPiloto();
+        reiniciarZona();
         velKmh = -1;
         if (tts != null) tts.shutdown();
         super.onDestroy();
@@ -277,6 +289,7 @@ public class ParadoService extends Service implements LocationListener {
         try { lm.removeUpdates(this); } catch (Exception ignored) { }
         gps = "GPS apagado";
         velKmh = -1;
+        reiniciarZona();
         soltarWakeLock();
         ocultarOverlay();
         actualizarPiloto();
@@ -322,6 +335,7 @@ public class ParadoService extends Service implements LocationListener {
             float dt = (l.getElapsedRealtimeNanos() - ultima.getElapsedRealtimeNanos()) / 1e9f;
             if (dt >= 1f) v = l.distanceTo(ultima) / dt;
         }
+        comprobarZona(l);
         ultima = l;
         ultFix = now;
         if (v < 0) {
@@ -471,7 +485,7 @@ public class ParadoService extends Service implements LocationListener {
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
-    // ---------- Piloto flotante: verde en marcha, rojo parado ----------
+    // ---------- Piloto flotante: verde en marcha, rojo parado; etiqueta azul si estás fuera de zona ----------
     private void actualizarPiloto() {
         boolean quiero = vivo && activo && p.getBoolean("piloto", true) && Settings.canDrawOverlays(this);
         if (!quiero) { quitarPiloto(); return; }
@@ -480,12 +494,12 @@ public class ParadoService extends Service implements LocationListener {
         long now = System.currentTimeMillis();
         int color;
         String txt;
+        int ambar = Color.rgb(242, 169, 0);
         if (paradoDesde != 0) {
             long el = now - paradoDesde;
             long lim = Math.max(1, p.getInt("lim", 10)) * 60000L;
             long pre = (long) (Math.max(0f, p.getFloat("pre", 1f)) * 60000f);
-            color = el >= lim - pre ? Color.rgb(242, 169, 0) : Color.rgb(228, 0, 43);
-            if (el >= lim) color = (el / 1000) % 2 == 0 ? Color.rgb(228, 0, 43) : Color.rgb(120, 0, 20);
+            color = el >= lim ? Color.rgb(228, 0, 43) : el >= lim - pre ? ambar : Color.rgb(228, 0, 43);
             txt = fmt(el);
         } else if (velKmh < 0) {
             color = Color.rgb(110, 110, 110);
@@ -499,17 +513,40 @@ public class ParadoService extends Service implements LocationListener {
         g.setColor(color);
         g.setStroke(dp(2), Color.WHITE);
         piloto.setBackground(g);
-        piloto.setTextColor(color == Color.rgb(242, 169, 0) ? Color.BLACK : Color.WHITE);
+        piloto.setTextColor(color == ambar ? Color.BLACK : Color.WHITE);
         piloto.setText(txt);
+        if (fueraZona && fueraDesde > 0) {
+            pilotoFuera.setText("Fuera " + fmt(now - fueraDesde));
+            pilotoFuera.setVisibility(View.VISIBLE);
+        } else pilotoFuera.setVisibility(View.GONE);
     }
 
     private void crearPiloto() {
+        pilotoBox = new LinearLayout(this);
+        pilotoBox.setOrientation(LinearLayout.VERTICAL);
+        pilotoBox.setGravity(Gravity.CENTER_HORIZONTAL);
         piloto = new TextView(this);
         piloto.setGravity(Gravity.CENTER);
         piloto.setTypeface(Typeface.DEFAULT_BOLD);
         piloto.setTextSize(13);
         int lado = dp(58);
-        pilotoLp = new WindowManager.LayoutParams(lado, lado,
+        pilotoBox.addView(piloto, new LinearLayout.LayoutParams(lado, lado));
+        pilotoFuera = new TextView(this);
+        pilotoFuera.setTextColor(Color.WHITE);
+        pilotoFuera.setTextSize(11);
+        pilotoFuera.setTypeface(Typeface.DEFAULT_BOLD);
+        pilotoFuera.setPadding(dp(7), dp(2), dp(7), dp(2));
+        GradientDrawable pg = new GradientDrawable();
+        pg.setColor(Color.rgb(31, 111, 235));
+        pg.setCornerRadius(dp(10));
+        pilotoFuera.setBackground(pg);
+        pilotoFuera.setVisibility(View.GONE);
+        LinearLayout.LayoutParams fl = new LinearLayout.LayoutParams(-2, -2);
+        fl.topMargin = dp(3);
+        pilotoBox.addView(pilotoFuera, fl);
+
+        pilotoLp = new WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
                 PixelFormat.TRANSLUCENT);
@@ -517,7 +554,7 @@ public class ParadoService extends Service implements LocationListener {
         int ancho = getResources().getDisplayMetrics().widthPixels;
         pilotoLp.x = p.getInt("pilotoX", ancho - lado - dp(8));
         pilotoLp.y = p.getInt("pilotoY", dp(160));
-        piloto.setOnTouchListener(new View.OnTouchListener() {
+        pilotoBox.setOnTouchListener(new View.OnTouchListener() {
             int x0, y0; float rx, ry; boolean movido;
             @Override public boolean onTouch(View v, MotionEvent e) {
                 switch (e.getAction()) {
@@ -528,7 +565,7 @@ public class ParadoService extends Service implements LocationListener {
                         int dx = (int) (e.getRawX() - rx), dy = (int) (e.getRawY() - ry);
                         if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) movido = true;
                         pilotoLp.x = x0 + dx; pilotoLp.y = y0 + dy;
-                        try { wm.updateViewLayout(piloto, pilotoLp); } catch (Exception ignored) { }
+                        try { wm.updateViewLayout(pilotoBox, pilotoLp); } catch (Exception ignored) { }
                         return true;
                     case MotionEvent.ACTION_UP:
                         if (movido) p.edit().putInt("pilotoX", pilotoLp.x).putInt("pilotoY", pilotoLp.y).apply();
@@ -543,14 +580,86 @@ public class ParadoService extends Service implements LocationListener {
                 return false;
             }
         });
-        try { wm.addView(piloto, pilotoLp); } catch (Exception e) { piloto = null; }
+        try { wm.addView(pilotoBox, pilotoLp); } catch (Exception e) { piloto = null; pilotoBox = null; }
     }
 
     private void quitarPiloto() {
-        if (piloto != null) {
-            try { wm.removeView(piloto); } catch (Exception ignored) { }
+        if (pilotoBox != null) {
+            try { wm.removeView(pilotoBox); } catch (Exception ignored) { }
         }
+        pilotoBox = null;
         piloto = null;
+        pilotoFuera = null;
+    }
+
+    // ---------- Zona (Rondas): un pitido discreto al salir y al volver, y contador de tiempo fuera ----------
+    private void comprobarZona(Location l) {
+        if (!p.getBoolean("zonaOn", true)) { reiniciarZona(); return; }
+        if (l.getAccuracy() > 60) return;
+        if (zona == null) zona = Zona.cargar(p);
+        boolean in = Zona.dentro(zona, l.getLatitude(), l.getLongitude());
+        double d = Zona.distanciaBorde(zona, l.getLatitude(), l.getLongitude());
+        long now = System.currentTimeMillis();
+        if (zonaConocida && !in && d <= 150) { cambiosZona = 0; return; } // margen: circulando por la propia Ronda
+        boolean objetivo = !in;
+        if (!zonaConocida) {
+            zonaConocida = true;
+            if (!objetivo && fueraZona && fueraDesde > 0) sumarFuera(now - fueraDesde);
+            if (objetivo) fueraDesde = fueraZona && fueraDesde > 0 ? fueraDesde : now;
+            else fueraDesde = 0;
+            fueraZona = objetivo;
+            cambiosZona = 0;
+            return;
+        }
+        if (objetivo == fueraZona) { cambiosZona = 0; return; }
+        if (++cambiosZona < 3) return; // 3 lecturas seguidas para no dar falsas alarmas
+        cambiosZona = 0;
+        if (objetivo) {
+            fueraZona = true;
+            fueraDesde = now;
+            pitido(true);
+            hablar("Fuera de zona.");
+        } else {
+            long dur = now - fueraDesde;
+            sumarFuera(dur);
+            fueraZona = false;
+            fueraDesde = 0;
+            pitido(false);
+            long min = dur / 60000;
+            hablar("Dentro de zona." + (min >= 1 ? " Has estado fuera " + min + (min == 1 ? " minuto." : " minutos.") : ""));
+        }
+        actualizarPiloto();
+    }
+
+    private void reiniciarZona() {
+        if (fueraZona && fueraDesde > 0) sumarFuera(System.currentTimeMillis() - fueraDesde);
+        fueraZona = false;
+        fueraDesde = 0;
+        zonaConocida = false;
+        cambiosZona = 0;
+    }
+
+    private void sumarFuera(long ms) {
+        String hoy = new java.text.SimpleDateFormat("yyyyMMdd", Locale.ROOT).format(new java.util.Date());
+        long previo = hoy.equals(p.getString("fueraDia", "")) ? p.getLong("fueraHoy", 0) : 0;
+        p.edit().putString("fueraDia", hoy).putLong("fueraHoy", previo + Math.max(0, ms)).apply();
+    }
+
+    /** Tiempo total fuera de zona hoy (incluido el tramo actual). */
+    static long fueraHoy(SharedPreferences p) {
+        String hoy = new java.text.SimpleDateFormat("yyyyMMdd", Locale.ROOT).format(new java.util.Date());
+        long t = hoy.equals(p.getString("fueraDia", "")) ? p.getLong("fueraHoy", 0) : 0;
+        if (fueraZona && fueraDesde > 0) t += System.currentTimeMillis() - fueraDesde;
+        return t;
+    }
+
+    private void pitido(boolean doble) {
+        try {
+            ToneGenerator tg = new ToneGenerator(AudioManager.STREAM_NOTIFICATION, 90);
+            tg.startTone(doble ? ToneGenerator.TONE_PROP_BEEP2 : ToneGenerator.TONE_PROP_BEEP, 500);
+            h.postDelayed(tg::release, 1200);
+        } catch (Exception ignored) { }
+        vibrar(doble ? new long[]{0, 120, 120, 120} : new long[]{0, 120});
     }
 
     // ---------- Notificaciones ----------
