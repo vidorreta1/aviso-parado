@@ -13,6 +13,6 @@ public class BootReceiver extends BroadcastReceiver {
         if (c.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) return;
         if (Build.VERSION.SDK_INT >= 29 && c.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
                 != PackageManager.PERMISSION_GRANTED) return;
-        try { c.startForegroundService(new Intent(c, ParadoService.class)); } catch (Exception ignored) { }
+        try { c.startForegroundService(new Intent(c, ParadoService.class).putExtra("boot", true)); } catch (Exception ignored) { }
     }
 }

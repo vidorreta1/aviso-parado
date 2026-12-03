@@ -16,6 +16,8 @@ import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.view.MotionEvent;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -51,9 +53,14 @@ public class ParadoService extends Service implements LocationListener {
     public static volatile boolean activo = false;
     public static volatile long paradoDesde = 0;
     public static volatile String gps = "GPS apagado";
+    public static volatile float velKmh = -1;
 
-    private static final float MOVE_M = 30f, MOVE_SPEED = 2.2f; // metros, m/s (~8 km/h)
-    private static final long QUIETO_MS = 45000;               // 45 s quieto = parado
+    // Detección por velocidad
+    private static final float LENTO = 1.4f;      // < 5 km/h = quieto
+    private static final float RAPIDO = 2.8f;     // > 10 km/h = en marcha
+    private static final float MOVE_M = 40f;      // o te has movido más de 40 m del sitio donde paraste
+    private static final long QUIETO_MS = 20000;  // 20 s quieto = parado (cuenta desde que paraste)
+    private static final long SIN_SENAL_MS = 40000; // sin GPS 40 s yendo despacio = parado
 
     private SharedPreferences p;
     private Handler h;
@@ -67,9 +74,17 @@ public class ParadoService extends Service implements LocationListener {
 
     private boolean hayAncla;
     private double aLat, aLon;
-    private long aT;
     private boolean avisado, alarmado;
     private long ultRep, ultMirada;
+    private boolean primerArranque = true;
+
+    private Location ultima;
+    private long ultFix, ultFixGps, lentoDesde;
+    private float ultVel = 99f;
+    private int rapidas;
+
+    private TextView piloto;
+    private WindowManager.LayoutParams pilotoLp;
 
     private final Runnable tick = new Runnable() {
         @Override public void run() {
@@ -103,20 +118,25 @@ public class ParadoService extends Service implements LocationListener {
                         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build());
             }
         });
-        if (!p.getBoolean("soloMoove", true)) activar(false);
         h.post(tick);
     }
 
     @Override public int onStartCommand(Intent i, int flags, int startId) {
         String a = i == null ? null : i.getAction();
+        if (primerArranque) {
+            primerArranque = false;
+            boolean desdeArranque = i != null && i.getBooleanExtra("boot", false);
+            // Al encenderla a mano empieza a vigilar ya; tras reiniciar el móvil espera a Moove si así está configurado
+            if (!desdeArranque || !p.getBoolean("soloMoove", true)) activar(false);
+        }
         if (a != null) switch (a) {
             case A_PARADO:
                 if (!activo) activar(false);
-                hayAncla = false;
                 setParado(System.currentTimeMillis());
+                if (ultima != null) { hayAncla = true; aLat = ultima.getLatitude(); aLon = ultima.getLongitude(); }
                 break;
             case A_MARCHA:
-                hayAncla = false;
+                lentoDesde = 0;
                 setMarcha();
                 break;
             case A_ACTIVAR: activar(true); break;
@@ -124,6 +144,7 @@ public class ParadoService extends Service implements LocationListener {
             case A_PROBAR: aviso(false, true); break;
             case A_REVISAR:
                 if (!p.getBoolean("soloMoove", true) && !activo) activar(false);
+                actualizarPiloto();
                 actualizarNotif();
                 break;
             case A_APAGAR:
@@ -144,6 +165,8 @@ public class ParadoService extends Service implements LocationListener {
         try { lm.removeUpdates(this); } catch (Exception ignored) { }
         soltarWakeLock();
         ocultarOverlay();
+        quitarPiloto();
+        velKmh = -1;
         if (tts != null) tts.shutdown();
         super.onDestroy();
     }
@@ -160,6 +183,16 @@ public class ParadoService extends Service implements LocationListener {
             }
             return;
         }
+        // Respaldo por si el GPS deja de mandar posiciones
+        if (paradoDesde == 0) {
+            if (lentoDesde != 0 && now - lentoDesde >= QUIETO_MS) setParado(lentoDesde);
+            else if (ultFix > 0 && now - ultFix >= SIN_SENAL_MS && ultVel < RAPIDO) setParado(ultFix);
+        }
+        if (ultFix == 0 || now - ultFix > 15000) {
+            velKmh = -1;
+            if (ultFix > 0) gps = "Sin señal GPS hace " + ((now - ultFix) / 1000) + " s";
+        }
+        actualizarPiloto();
         if (paradoDesde == 0) return;
         long lim = Math.max(1, p.getInt("lim", 10)) * 60000L;
         long pre = (long) (Math.max(0f, p.getFloat("pre", 1f)) * 60000f);
@@ -186,13 +219,15 @@ public class ParadoService extends Service implements LocationListener {
         try {
             UsageStatsManager um = (UsageStatsManager) getSystemService(Context.USAGE_STATS_SERVICE);
             long now = System.currentTimeMillis();
-            UsageEvents ev = um.queryEvents(now - 10000, now);
+            // La última app que pasó a primer plano en los últimos 30 min es la que está abierta
+            UsageEvents ev = um.queryEvents(now - 30 * 60000L, now);
             UsageEvents.Event e = new UsageEvents.Event();
+            String ultimaApp = null;
             while (ev.hasNextEvent()) {
                 ev.getNextEvent(e);
-                if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND && pkg.equals(e.getPackageName()))
-                    return true;
+                if (e.getEventType() == UsageEvents.Event.MOVE_TO_FOREGROUND) ultimaApp = e.getPackageName();
             }
+            return pkg.equals(ultimaApp);
         } catch (Exception ignored) { }
         return false;
     }
@@ -203,12 +238,28 @@ public class ParadoService extends Service implements LocationListener {
         activo = true;
         hayAncla = false;
         paradoDesde = 0;
+        lentoDesde = 0;
+        rapidas = 0;
+        ultima = null;
+        ultFix = 0;
+        ultFixGps = 0;
+        ultVel = 99f;
         resetFlags();
         if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
+            gps = "Buscando GPS…";
+            boolean alguno = false;
             try {
-                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000, 0, this, Looper.getMainLooper());
-                gps = "Buscando GPS…";
-            } catch (Exception e) { gps = "GPS no disponible"; }
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000, 0, this, Looper.getMainLooper());
+                alguno = true;
+            } catch (Exception ignored) { }
+            try {
+                if (Build.VERSION.SDK_INT >= 31 && lm.hasProvider(LocationManager.FUSED_PROVIDER))
+                    lm.requestLocationUpdates(LocationManager.FUSED_PROVIDER, 2000, 0, this, Looper.getMainLooper());
+                else if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER))
+                    lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000, 0, this, Looper.getMainLooper());
+                alguno = true;
+            } catch (Exception ignored) { }
+            if (!alguno) gps = "GPS no disponible";
         } else gps = "Falta permiso de ubicación";
         try {
             PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -225,8 +276,10 @@ public class ParadoService extends Service implements LocationListener {
         resetFlags();
         try { lm.removeUpdates(this); } catch (Exception ignored) { }
         gps = "GPS apagado";
+        velKmh = -1;
         soltarWakeLock();
         ocultarOverlay();
+        actualizarPiloto();
         actualizarNotif();
     }
 
@@ -246,31 +299,65 @@ public class ParadoService extends Service implements LocationListener {
 
     private void setMarcha() {
         paradoDesde = 0;
+        hayAncla = false;
+        rapidas = 0;
         resetFlags();
         ocultarOverlay();
+        actualizarPiloto();
         actualizarNotif();
     }
 
-    // ---------- GPS ----------
+    // ---------- GPS: decide por velocidad ----------
     @Override public void onLocationChanged(Location l) {
-        gps = "GPS activo · " + Math.round(l.getAccuracy()) + " m";
-        if (!activo || l.getAccuracy() > 80) return;
+        if (!activo) return;
         long now = System.currentTimeMillis();
-        boolean rapido = l.hasSpeed() && l.getSpeed() > MOVE_SPEED;
-        if (!hayAncla) {
-            hayAncla = true;
-            aLat = l.getLatitude(); aLon = l.getLongitude(); aT = now;
+        boolean esGps = LocationManager.GPS_PROVIDER.equals(l.getProvider());
+        if (esGps) ultFixGps = now;
+        else if (now - ultFixGps < 5000) return; // ya hay GPS bueno: ignoro las otras fuentes
+
+        // Velocidad: la que da el GPS, o calculada entre dos posiciones
+        float v = -1;
+        if (l.hasSpeed()) v = l.getSpeed();
+        else if (ultima != null && l.getAccuracy() <= 60 && ultima.getAccuracy() <= 60) {
+            float dt = (l.getElapsedRealtimeNanos() - ultima.getElapsedRealtimeNanos()) / 1e9f;
+            if (dt >= 1f) v = l.distanceTo(ultima) / dt;
+        }
+        ultima = l;
+        ultFix = now;
+        if (v < 0) {
+            gps = "GPS ±" + Math.round(l.getAccuracy()) + " m · calculando velocidad";
             return;
         }
-        float[] d = new float[1];
-        Location.distanceBetween(aLat, aLon, l.getLatitude(), l.getLongitude(), d);
-        boolean movido = d[0] > Math.max(MOVE_M, l.getAccuracy());
-        if (rapido || movido) {
-            aLat = l.getLatitude(); aLon = l.getLongitude(); aT = now;
-            if (paradoDesde != 0) setMarcha();
-        } else if (paradoDesde == 0 && now - aT >= QUIETO_MS) {
-            setParado(aT);
+        ultVel = v;
+        velKmh = v * 3.6f;
+        gps = "GPS ±" + Math.round(l.getAccuracy()) + " m · " + Math.round(velKmh) + " km/h";
+
+        if (paradoDesde == 0) {
+            if (v < LENTO) {
+                if (lentoDesde == 0) lentoDesde = now;
+                if (now - lentoDesde >= QUIETO_MS) {
+                    setParado(lentoDesde);
+                    hayAncla = true;
+                    aLat = l.getLatitude(); aLon = l.getLongitude();
+                }
+            } else if (v > LENTO * 1.5f) {
+                lentoDesde = 0;
+            }
+        } else {
+            boolean movido = false;
+            if (hayAncla && l.getAccuracy() <= 60) {
+                float[] d = new float[1];
+                Location.distanceBetween(aLat, aLon, l.getLatitude(), l.getLongitude(), d);
+                movido = d[0] > Math.max(MOVE_M, l.getAccuracy() * 1.5f);
+            } else if (!hayAncla && l.getAccuracy() <= 60) {
+                hayAncla = true;
+                aLat = l.getLatitude(); aLon = l.getLongitude();
+            }
+            if (v > RAPIDO || movido) {
+                if (++rapidas >= 2) { lentoDesde = 0; setMarcha(); }
+            } else rapidas = 0;
         }
+        actualizarPiloto();
     }
     @Override public void onProviderEnabled(String s) { }
     @Override public void onProviderDisabled(String s) { gps = "GPS desactivado en el móvil"; }
@@ -383,6 +470,88 @@ public class ParadoService extends Service implements LocationListener {
     }
 
     private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+
+    // ---------- Piloto flotante: verde en marcha, rojo parado ----------
+    private void actualizarPiloto() {
+        boolean quiero = vivo && activo && p.getBoolean("piloto", true) && Settings.canDrawOverlays(this);
+        if (!quiero) { quitarPiloto(); return; }
+        if (piloto == null) crearPiloto();
+        if (piloto == null) return;
+        long now = System.currentTimeMillis();
+        int color;
+        String txt;
+        if (paradoDesde != 0) {
+            long el = now - paradoDesde;
+            long lim = Math.max(1, p.getInt("lim", 10)) * 60000L;
+            long pre = (long) (Math.max(0f, p.getFloat("pre", 1f)) * 60000f);
+            color = el >= lim - pre ? Color.rgb(242, 169, 0) : Color.rgb(228, 0, 43);
+            if (el >= lim) color = (el / 1000) % 2 == 0 ? Color.rgb(228, 0, 43) : Color.rgb(120, 0, 20);
+            txt = fmt(el);
+        } else if (velKmh < 0) {
+            color = Color.rgb(110, 110, 110);
+            txt = "GPS";
+        } else {
+            color = Color.rgb(31, 163, 91);
+            txt = Math.round(velKmh) + "";
+        }
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.OVAL);
+        g.setColor(color);
+        g.setStroke(dp(2), Color.WHITE);
+        piloto.setBackground(g);
+        piloto.setTextColor(color == Color.rgb(242, 169, 0) ? Color.BLACK : Color.WHITE);
+        piloto.setText(txt);
+    }
+
+    private void crearPiloto() {
+        piloto = new TextView(this);
+        piloto.setGravity(Gravity.CENTER);
+        piloto.setTypeface(Typeface.DEFAULT_BOLD);
+        piloto.setTextSize(13);
+        int lado = dp(58);
+        pilotoLp = new WindowManager.LayoutParams(lado, lado,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT);
+        pilotoLp.gravity = Gravity.TOP | Gravity.START;
+        int ancho = getResources().getDisplayMetrics().widthPixels;
+        pilotoLp.x = p.getInt("pilotoX", ancho - lado - dp(8));
+        pilotoLp.y = p.getInt("pilotoY", dp(160));
+        piloto.setOnTouchListener(new View.OnTouchListener() {
+            int x0, y0; float rx, ry; boolean movido;
+            @Override public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        x0 = pilotoLp.x; y0 = pilotoLp.y; rx = e.getRawX(); ry = e.getRawY(); movido = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int dx = (int) (e.getRawX() - rx), dy = (int) (e.getRawY() - ry);
+                        if (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6)) movido = true;
+                        pilotoLp.x = x0 + dx; pilotoLp.y = y0 + dy;
+                        try { wm.updateViewLayout(piloto, pilotoLp); } catch (Exception ignored) { }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (movido) p.edit().putInt("pilotoX", pilotoLp.x).putInt("pilotoY", pilotoLp.y).apply();
+                        else {
+                            try {
+                                startActivity(new Intent(ParadoService.this, MainActivity.class)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP));
+                            } catch (Exception ignored) { }
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+        try { wm.addView(piloto, pilotoLp); } catch (Exception e) { piloto = null; }
+    }
+
+    private void quitarPiloto() {
+        if (piloto != null) {
+            try { wm.removeView(piloto); } catch (Exception ignored) { }
+        }
+        piloto = null;
+    }
 
     // ---------- Notificaciones ----------
     private void crearCanales() {

@@ -105,6 +105,7 @@ public class MainActivity extends Activity {
         tApp.setPadding(0, dp(6), 0, dp(6));
         c.addView(tApp);
         c.addView(boton("Elegir app de conductor", GRIS, v -> elegirApp()), lpBoton(48));
+        c.addView(interruptor("Piloto en pantalla (verde en marcha, rojo parado)", "piloto", true));
         c.addView(interruptor("Aviso por voz", "voz", true));
         c.addView(interruptor("Repetir cada minuto pasado el límite", "rep", true));
         c.addView(boton("Probar aviso (sale en 5 s)", AMBAR, v -> probar()), lpBoton(52));
@@ -163,7 +164,7 @@ public class MainActivity extends Activity {
                 tEstado.setTextColor(el >= lim - pre ? AMBAR : ROJO);
             }
         }
-        tGps.setText(ParadoService.vivo ? ParadoService.gps : "");
+        tGps.setText(ParadoService.vivo && ParadoService.activo ? ParadoService.gps : "");
     }
 
     private void pintarPermisos() {
